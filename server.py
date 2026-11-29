@@ -5,6 +5,9 @@ import mimetypes
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,6 +57,40 @@ def collect_once():
         }
 
 
+app_status = {}
+status_lock = threading.Lock()
+
+
+def _check_one(app):
+    url = app.get("lan") or app.get("wan") or ""
+    name = app.get("name") or ""
+    if not name or not url:
+        return name, False
+    try:
+        req = urllib.request.Request(url, method="GET", headers={"User-Agent": "daohang-status/1.0"})
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            return name, resp.status < 500
+    except urllib.error.HTTPError:
+        return name, True
+    except Exception:
+        return name, False
+
+
+def status_loop():
+    while True:
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            apps = cfg.get("dockerApps") or []
+        except Exception:
+            apps = []
+        if apps:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = dict(pool.map(_check_one, apps))
+            with status_lock:
+                app_status.update(results)
+        time.sleep(30)
+
+
 def collector_loop():
     while True:
         collect_once()
@@ -100,6 +137,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if path == "/api/status":
+            with status_lock:
+                body = json.dumps(app_status, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/config":
             try:
                 body = CONFIG_PATH.read_bytes()
@@ -146,4 +193,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=collector_loop, daemon=True).start()
+    threading.Thread(target=status_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
